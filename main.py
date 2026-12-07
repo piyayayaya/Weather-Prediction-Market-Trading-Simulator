@@ -9,12 +9,6 @@ import statistics
 from typing import Dict, List, Tuple
 
 import requests
-from scipy.stats import norm
-
-try:
-    import matplotlib.pyplot as plt
-except ImportError:
-    plt = None
 
 
 # ==================================================
@@ -219,11 +213,13 @@ def align_historical_data(
 def calculate_event_base_rate(
     actuals: List[float],
     threshold: float,
+    predicate=None,
 ) -> Tuple[float, int, int]:
     if not actuals:
         raise ValueError("Historical actuals cannot be empty.")
 
-    yes_days = sum(actual >= threshold for actual in actuals)
+    is_yes = predicate if predicate is not None else lambda actual: actual >= threshold
+    yes_days = sum(is_yes(actual) for actual in actuals)
     no_days = len(actuals) - yes_days
     base_rate = yes_days / len(actuals)
 
@@ -255,6 +251,10 @@ def empirical_rainfall_probability(
     historical_errors: List[float],
     threshold: float,
 ) -> float:
+    return empirical_event_probability(forecast, historical_errors, lambda value: value >= threshold)
+
+
+def empirical_event_probability(forecast, historical_errors, is_yes):
     if not historical_errors:
         raise ValueError("Historical errors cannot be empty.")
 
@@ -263,7 +263,7 @@ def empirical_rainfall_probability(
     for error in historical_errors:
         simulated_actual = max(0.0, forecast + error)
 
-        if simulated_actual >= threshold:
+        if is_yes(simulated_actual):
             successes += 1
 
     return successes / len(historical_errors)
@@ -276,6 +276,8 @@ def normal_rainfall_probability(
 ) -> float:
     if error_sd <= 0:
         raise ValueError("Forecast error SD must be positive.")
+
+    from scipy.stats import norm
 
     z_score = (threshold - corrected_forecast) / error_sd
     return float(1.0 - norm.cdf(z_score))
@@ -315,11 +317,23 @@ def calculate_brier_score(
     ) / len(probabilities)
 
 
+def training_indices(test_index, decided_at, settled_at):
+    if decided_at is None:
+        return range(test_index)
+    return [i for i in range(test_index) if settled_at[i] <= decided_at[test_index]]
+
+
 def choose_shrinkage_lambda(
     forecasts: List[float],
     actuals: List[float],
     threshold: float,
     minimum_training_days: int = INNER_CALIBRATION_TRAINING_DAYS,
+    *,
+    predicate=None,
+    modeled_predicate=None,
+    decided_at=None,
+    settled_at=None,
+    minimum_evaluations=1,
 ) -> Tuple[float, Dict[float, float]]:
     lambda_grid = [i / 10 for i in range(11)]
 
@@ -332,13 +346,20 @@ def choose_shrinkage_lambda(
     }
     outcomes: List[int] = []
 
+    is_yes = predicate if predicate is not None else lambda actual: actual >= threshold
+    modeled_yes = modeled_predicate if modeled_predicate is not None else is_yes
+
     for test_index in range(minimum_training_days, len(forecasts)):
-        training_forecasts = forecasts[:test_index]
-        training_actuals = actuals[:test_index]
+        indices = training_indices(test_index, decided_at, settled_at)
+        if len(indices) < minimum_training_days:
+            continue
+        training_forecasts = [forecasts[i] for i in indices]
+        training_actuals = [actuals[i] for i in indices]
 
         training_base_rate, _, _ = calculate_event_base_rate(
             training_actuals,
             threshold,
+            is_yes,
         )
 
         _, _, training_errors = analyze_forecast_errors(
@@ -346,13 +367,13 @@ def choose_shrinkage_lambda(
             training_actuals,
         )
 
-        raw_probability = empirical_rainfall_probability(
+        raw_probability = empirical_event_probability(
             forecasts[test_index],
             training_errors,
-            threshold,
+            modeled_yes,
         )
 
-        outcome = int(actuals[test_index] >= threshold)
+        outcome = int(is_yes(actuals[test_index]))
         outcomes.append(outcome)
 
         for candidate_lambda in lambda_grid:
@@ -363,6 +384,9 @@ def choose_shrinkage_lambda(
                     candidate_lambda,
                 )
             )
+
+    if len(outcomes) < minimum_evaluations:
+        return 0.0, {}
 
     lambda_scores = {
         candidate_lambda: calculate_brier_score(
@@ -442,6 +466,11 @@ def run_calibrated_walk_forward_validation(
     actuals: List[float],
     threshold: float,
     minimum_training_days: int = OUTER_VALIDATION_TRAINING_DAYS,
+    *,
+    predicate=None,
+    modeled_predicate=None,
+    decided_at=None,
+    settled_at=None,
 ) -> Dict:
     if not (len(dates) == len(forecasts) == len(actuals)):
         raise ValueError("Dates, forecasts, and actuals must have equal length.")
@@ -453,13 +482,20 @@ def run_calibrated_walk_forward_validation(
     selected_lambdas: List[float] = []
     rows = []
 
+    is_yes = predicate if predicate is not None else lambda actual: actual >= threshold
+    modeled_yes = modeled_predicate if modeled_predicate is not None else is_yes
+
     for test_index in range(minimum_training_days, len(forecasts)):
-        training_forecasts = forecasts[:test_index]
-        training_actuals = actuals[:test_index]
+        indices = training_indices(test_index, decided_at, settled_at)
+        if len(indices) < minimum_training_days:
+            continue
+        training_forecasts = [forecasts[i] for i in indices]
+        training_actuals = [actuals[i] for i in indices]
 
         training_base_rate, _, _ = calculate_event_base_rate(
             training_actuals,
             threshold,
+            is_yes,
         )
 
         _, _, training_errors = analyze_forecast_errors(
@@ -472,12 +508,16 @@ def run_calibrated_walk_forward_validation(
             training_actuals,
             threshold,
             INNER_CALIBRATION_TRAINING_DAYS,
+            predicate=is_yes,
+            modeled_predicate=modeled_yes,
+            decided_at=[decided_at[i] for i in indices] if decided_at is not None else None,
+            settled_at=[settled_at[i] for i in indices] if settled_at is not None else None,
         )
 
-        raw_probability = empirical_rainfall_probability(
+        raw_probability = empirical_event_probability(
             forecasts[test_index],
             training_errors,
-            threshold,
+            modeled_yes,
         )
 
         calibrated_probability = shrink_probability(
@@ -486,7 +526,7 @@ def run_calibrated_walk_forward_validation(
             selected_lambda,
         )
 
-        outcome = int(actuals[test_index] >= threshold)
+        outcome = int(is_yes(actuals[test_index]))
 
         baseline_predictions.append(training_base_rate)
         raw_predictions.append(raw_probability)
@@ -511,7 +551,7 @@ def run_calibrated_walk_forward_validation(
     raw_brier = calculate_brier_score(raw_predictions, outcomes)
     calibrated_brier = calculate_brier_score(calibrated_predictions, outcomes)
 
-    calibrated_skill = 1.0 - calibrated_brier / baseline_brier
+    calibrated_skill = 1.0 - calibrated_brier / baseline_brier if baseline_brier else None
 
     calibration_rows, calibrated_ece = build_calibration_table(
         calibrated_predictions,
@@ -698,6 +738,14 @@ def execute_sell(
 # ==================================================
 
 
+def entry_edge(fair_value, effective_ask):
+    return fair_value - effective_ask
+
+
+def should_exit(fair_value, effective_bid, exit_buffer):
+    return effective_bid > fair_value + exit_buffer
+
+
 def calculate_kelly_size(
     probability: float,
     price: float,
@@ -707,7 +755,7 @@ def calculate_kelly_size(
     kelly_fraction: float,
     max_cash_fraction: float = MAX_CASH_FRACTION,
 ) -> int:
-    edge = probability - price
+    edge = entry_edge(probability, price)
 
     if edge <= 0 or price <= 0 or price >= 1:
         return 0
@@ -827,7 +875,7 @@ def run_settlement_trading_day(
         actions = []
 
         # Model-based exits before adding new risk.
-        if yes_position > 0 and yes_bid > yes_fair + exit_buffer:
+        if yes_position > 0 and should_exit(yes_fair, yes_bid, exit_buffer):
             size = yes_position
             (
                 yes_position,
@@ -848,7 +896,7 @@ def run_settlement_trading_day(
             transaction_count += 1
             actions.append(f"SELL YES {size} @ {yes_bid:.3f}")
 
-        if no_position > 0 and no_bid > no_fair + exit_buffer:
+        if no_position > 0 and should_exit(no_fair, no_bid, exit_buffer):
             size = no_position
             (
                 yes_position,
@@ -869,8 +917,8 @@ def run_settlement_trading_day(
             transaction_count += 1
             actions.append(f"SELL NO {size} @ {no_bid:.3f}")
 
-        yes_edge = yes_fair - yes_ask
-        no_edge = no_fair - no_ask
+        yes_edge = entry_edge(yes_fair, yes_ask)
+        no_edge = entry_edge(no_fair, no_ask)
 
         # Open/add only when executable edge clears threshold.
         if max(yes_edge, no_edge) > edge_threshold:
@@ -1457,7 +1505,9 @@ def create_charts(
     efficiency_rows: List[Dict],
     kelly_rows: List[Dict],
 ) -> None:
-    if plt is None:
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
         print("\nmatplotlib is not installed; skipping charts.")
         return
 
@@ -1721,7 +1771,8 @@ def main() -> None:
     print("Calibrated Brier:", round(validation["calibrated_brier"], 4))
     print(
         "Calibrated Brier skill:",
-        f"{100 * validation['calibrated_skill']:.1f}%",
+        f"{100 * validation['calibrated_skill']:.1f}%"
+        if validation['calibrated_skill'] is not None else "undefined",
     )
     print("Calibration ECE:", round(validation["calibrated_ece"], 4))
     print("Average selected lambda:", round(validation["average_lambda"], 3))
@@ -1928,7 +1979,8 @@ def main() -> None:
     )
     print(
         "OOS Brier skill vs base rate:",
-        f"{100 * validation['calibrated_skill']:.1f}%",
+        f"{100 * validation['calibrated_skill']:.1f}%"
+        if validation['calibrated_skill'] is not None else "undefined",
     )
     print(
         "Baseline simulated mean P&L:",
@@ -1957,4 +2009,11 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:2] == ["--kalshi-paper"]:
+        sys.modules.setdefault("main", sys.modules[__name__])
+        from paper_trading import cli
+
+        raise SystemExit(cli(sys.argv[2:]))
     main()
